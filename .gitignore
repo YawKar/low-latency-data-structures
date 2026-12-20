@@ -6,3 +6,5 @@
 heaptrack.*.*
 # perf c2c data
 perf.data*
+# direnv
+.direnv
