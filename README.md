@@ -19,8 +19,8 @@ market-data fan-out, low-jitter audio).
 | [`spmc`] | bounded broadcast, 1 producer, cloneable consumers | `Send`, `!Sync` | up-front |
 | [`seqlock`] | single-writer, multi-reader cell | reader is `Send + Sync`, writer is `Send` | up-front |
 
-All primitives are bounded with a compile-time `CAPACITY` that must be a power
-of two. None of them allocate on the hot path. The SPMC and SeqLock primitives
+SPSC and SPMC are bounded with a compile-time `CAPACITY` that must be a
+power of two. None of the primitives allocate on the hot path. The SPMC and SeqLock primitives
 read with seq-number validation, so the value type must implement
 [`bytemuck::AnyBitPattern`].
 
@@ -80,123 +80,258 @@ cargo run --release --example seqlock_hello
 
 ## Benchmarks
 
-Numbers below are from this machine and this kernel cmdline. They are useful
-as an order-of-magnitude reference, not as a vendor-style "X ns" claim. To
-reproduce on your hardware, run the recipes from the `justfile` listed under
-each table.
+Numbers below are from one laptop with the setup described below. They are
+useful as an order-of-magnitude reference, not as a vendor-style "X ns" claim.
+To reproduce on your hardware, run the `justfile` recipes listed under each
+table.
 
-### Single-thread micro (Criterion, no cross-core traffic)
+### How to read the tables
 
-| Primitive | Cap | Time per op |
-| --- | --- | --- |
-| SPSC ping-pong | 64 | 2.74 ns |
-| SPSC ping-pong | 1024 | 2.67 ns |
-| SPSC ping-pong | 65536 | 2.72 ns |
-| SeqLock write+read | n/a | 3.18 ns |
-| SPMC publish+try_read | 64 | 4.57 ns |
-| SPMC publish+try_read | 1024 | 4.64 ns |
-| SPMC publish+try_read | 65536 | 4.59 ns |
+Every benchmark was run twice on the same machine:
 
-Recipes: `just bench-spsc-micro`, `just bench-seqlock-micro`, `just bench-spmc-micro`.
+- **Turbo off**: the full setup below, including `no_turbo=1`. This is the
+  state `just setup-cores 7,8` leaves the machine in.
+- **Turbo on**: exactly the same setup, except `no_turbo=0`.
 
-### Cross-core handoff (cores 7 + 8, isolated)
+Tables with a single metric give each run its own column. Wider tables put
+both runs in one cell as `turbo off / turbo on`.
 
-Latency from the producing write to the matching consuming read, in ns.
+> **About `no_turbo=1`.** Turning turbo off pins the cores at the 2.6 GHz
+> base clock. That gives a fixed frequency and repeatable runs, but it makes
+> every latency here noticeably higher than on an ordinary system with turbo
+> on (`no_turbo=0`, the default on most desktops and servers). On this machine
+> the turbo-off numbers are about 1.5x to 2x slower. When comparing with
+> numbers measured elsewhere, use the turbo-on column. Keep in mind that turbo
+> clocks on a laptop depend on temperature and power limits, so the turbo-on
+> numbers move more from run to run.
 
-| Primitive | p50 | p90 | p99 | p99.9 | max |
-| --- | --- | --- | --- | --- | --- |
-| SPSC | 209 | 226 | 233 | 268 | N/A* |
-| SPMC | 120 | 148 | 184 | 188 | N/A* |
-| SeqLock | 84 | 85 | 97 | 98 | N/A* |
-
-> N/A* because my laptop's SMI interruptions can't be turned off
-
-Recipes: `just bench-spsc-handoff 7,8`, `just bench-spmc-handoff 7,8`,
-`just bench-seqlock-handoff 7,8`.
-
-### SPSC throttled-producer offered-load sweep
-
-User-perceived (coordinated-omission-corrected) latency for a producer firing
-at a fixed rate, consumer draining as fast as possible:
-
-| Offered (ops/s) | p50 | p99 | p99.9 | Notes |
-| --- | --- | --- | --- | --- |
-| 1 M | 215 ns | 295 ns | 313 ns* | comfortable |
-| 10 M | 235 ns | 313 ns | 335 ns* | comfortable |
-| 28 M | 356 ns | 423 ns | 506 ns* | comfortable |
-| 30 M | 453 ns | 615 ns | 695 ns* | comfortable |
-| 35 M | 1109 ns | 1383 ns | 4786 ns* | comfortable but near the knee |
-| 50 M+ | saturated (effective ~35.001 M/s) | | | |
-
-> ns* are highly unstable because of my laptop's SMI interruptions
-
-Recipe: `just bench-spsc-throttled 7,8`.
-
-### SPSC cold-cache drain (regular vs hugepage)
-
-Per-item drain cost for capacities that span L1 to deep L2/L3, after a 64 MiB
-flush buffer evicts every cache level:
-
-| Capacity | Bytes | Regular | Hugepage | Hugepage / regular |
-| --- | --- | --- | --- | --- |
-| 512 | 32 KiB | 7 ns | 7 ns | 1.00x |
-| 8 192 | 512 KiB | 6 ns | 6 ns | 1.00x |
-| 131 072 | 8 MiB | 6 ns | 6 ns | 1.00x |
-| 1 048 576 | 64 MiB | 6 ns | 7 ns | 0.86x |
-
-Hugepages need `vm.nr_hugepages > 0`. Recipe: `just bench-spsc-drain 7,8`
-after `just enable-hugepages`.
-
-### SPMC lapped recovery (CAPACITY=128, 2s run)
-
-Producer flat out, consumer adds a fixed delay between reads. `Value` latency
-is the time taken by a successful read, `Lapped` latency is the cost of
-detecting and recovering from a lap:
-
-| Per-read delay | Lapped % | Value p50 | Value p99 | Lapped p50 | Skipped p50 |
-| --- | --- | --- | --- | --- | --- |
-| 0 ns | 1.6 % | 15 ns | 73 ns | 109 ns | 132 |
-| 38 ns | 7.1 % | 15 ns | 77 ns | 74 ns | 131 |
-| 192 ns | 14 % | 15 ns | 78 ns | 70 ns | 138 |
-| 771 ns | 34 % | 57 ns | 131 ns | 87 ns | 183 |
-| 3.8 us | 100 % | 62 ns | 142 ns | 75 ns | 267 |
-
-Recipe: `just bench-spmc-lapped 7,8`.
-
-### SPMC capacity sweep (sustained producer, 2s per cell)
-
-Single trailing consumer, value latency and lap rate as the slot ring grows:
-
-| Capacity | Published | Values read | Lapped | p50 | p99 | p99.9 |
-| --- | --- | --- | --- | --- | --- | --- |
-| 16 | 128 M | 18 M | 5.4 M | 55 ns | 113 ns | 132 ns |
-| 256 | 132 M | 45 M | 336 k | 15 ns | 60 ns | 79 ns |
-| 4 096 | 133 M | 49 M | 21 k | 14 ns | 17 ns | 67 ns |
-| 65 536 | 132 M | 49 M | 1.3 k | 14 ns | 15 ns | 52 ns |
-| 1 048 576 | 133 M | 49 M | 80 | 14 ns | 16 ns | 92 ns |
-
-Recipe: `just bench-spmc-capacity-sweep 7,8`.
+> **About tails.** This laptop has SMIs (system management interrupts) that
+> can't be turned off. They show up as occasional stalls of tens to hundreds
+> of microseconds, invisible to the OS and unrelated to the code under test.
+> Any single run is likely to catch at least one, so the max of a run measures
+> when the SMI happened to land rather than the data structure. That is why
+> every max is reported as `N/A*`. Lower percentiles can be hit too: treat any
+> p99.9 in the tens of microseconds or more as an SMI hit, not as queue
+> behaviour. Values marked `*` are affected.
 
 ### Setup
 
 TODO: test it on hetzner dedicated
 
 ```
-CPU:        Intel i7-10750H @ 2.6 GHz, 6 cores / 12 threads
+CPU:        Intel i7-10750H, 2.6 GHz base / 5.0 GHz max turbo,
+            6 cores / 12 threads, TSC at 2.59 GHz
 L1d/L1i:    32 KiB / 32 KiB per core
 L2:         256 KiB per core
 L3:         12 MiB shared
-Kernel:     Linux 6.18.36 (NixOS 26.05)
+Kernel:     Linux 6.18.69 (NixOS 26.11)
+Rust:       rustc 1.95.0
 cmdline:    isolcpus=7,8 nohz_full=7,8 rcu_nocbs=7,8
             intel_idle.max_cstate=0 processor.max_cstate=0
-Tuning:     scaling_governor=performance on 7,8
-            no_turbo=1, SMT siblings of 7 and 8 offlined (cpu 1,2)
+Tuning:     scaling_governor=performance, EPP=performance on 7,8
+            SMT siblings of 7 and 8 offlined (cpu 1,2)
             vm.nr_hugepages=64 (for the drain bench)
+            no_turbo=1 (turbo off run) or no_turbo=0 (turbo on run)
 ```
 
 The `just setup-cores 7,8` recipe applies the runtime knobs (governor,
-turbo, sibling offline). The boot-time knobs (`isolcpus`, `nohz_full`,
-`rcu_nocbs`, `intel_idle.max_cstate=0`) need to be in your kernel cmdline.
+`no_turbo=1`, sibling offline). For the turbo-on run, follow it with
+`echo 0 | sudo tee /sys/devices/system/cpu/intel_pstate/no_turbo`. The
+boot-time knobs (`isolcpus`, `nohz_full`, `rcu_nocbs`,
+`intel_idle.max_cstate=0`) need to be in your kernel cmdline. The Criterion
+micro benches were pinned to isolated core 7 with `taskset -c 7`.
+
+### SPSC
+
+A bounded, wait-free FIFO queue for exactly one producer thread and one
+consumer thread. `push` hands the item back when the queue is full and `pop`
+returns `None` when it is empty, so neither side ever blocks or allocates. The
+ring buffer can optionally live on hugepages.
+
+#### Single-thread micro (Criterion, no cross-core traffic)
+
+One thread pushes an item and pops it straight back.
+
+| Capacity | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| 64 | 4.42 ns | 2.75 ns | 1.61x |
+| 1024 | 4.30 ns | 2.66 ns | 1.62x |
+| 65536 | 4.42 ns | 2.74 ns | 1.61x |
+
+Recipe: `taskset -c 7 just bench-spsc-micro`.
+
+#### Cross-core handoff (cores 7 + 8)
+
+Latency from a `push` on one core to the matching `pop` on the other, with
+`CAPACITY=1`.
+
+| Percentile | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| p50 | 204 ns | 120 ns | 1.70x |
+| p90 | 221 ns | 128 ns | 1.73x |
+| p99 | 245 ns | 134 ns | 1.83x |
+| p99.9 | 264 ns | 135 ns | 1.96x |
+| max | N/A* | N/A* | n/a |
+
+> N/A* because SMI hits on my laptop make the max meaningless. See
+> "About tails" above.
+
+Recipe: `just bench-spsc-handoff 7,8`.
+
+#### Throttled-producer offered-load sweep
+
+User-perceived (coordinated-omission-corrected) latency for a producer firing
+at a fixed rate while the consumer drains as fast as it can. `CAPACITY=4096`.
+
+| Offered (ops/s) | p50 | p99 | p99.9 |
+| --- | --- | --- | --- |
+| 1 M | 221 ns / 131 ns | 287 ns / 166 ns | 322 ns / 171 ns |
+| 10 M | 242 ns / 129 ns | 315 ns / 189 ns | 338 ns / 202 ns |
+| 20 M | 309 ns / 151 ns | 412 ns / 213 ns | 451 ns / 13.0 us* |
+| 30 M | 396 ns / 175 ns | 496 ns / 242 ns | 306 us* / 9.4 us* |
+| 35 M | 147 us / 194 ns | 301 us / 253 ns | 310 us / 275 ns |
+| 40 M | saturated / 206 ns | saturated / 256 ns | saturated / 281 ns |
+| 50 M | saturated / 253 ns | saturated / 314 ns | saturated / 348 ns |
+
+With turbo off, the consumer tops out at about 35.0 M ops/s. At 35 M it only
+just keeps up, so a backlog builds and latency jumps to hundreds of
+microseconds. From 40 M up the queue saturates (effective rate about
+35.0 M ops/s). With turbo on, none of the default rates saturates, and p50
+stays near 250 ns even at 50 M ops/s.
+
+Recipe: `just bench-spsc-throttled 7,8`.
+
+#### Cold-cache drain (regular vs hugepage)
+
+Per-item drain cost for capacities that span L1 to beyond L3, after a 64 MiB
+flush buffer evicts every cache level. Median of 7 trials per cell.
+
+| Capacity | Bytes | Regular | Hugepage |
+| --- | --- | --- | --- |
+| 512 | 32 KiB | 8 ns / 6 ns | 7 ns / 8 ns |
+| 8 192 | 512 KiB | 6 ns / 5 ns | 6 ns / 4 ns |
+| 131 072 | 8 MiB | 7 ns / 4 ns | 6 ns / 4 ns |
+| 1 048 576 | 64 MiB | 6 ns / 4 ns | 7 ns / 4 ns |
+
+The bench reports whole nanoseconds, so a 1 ns difference is within noise. At
+these sizes hugepages show no consistent win over regular pages.
+
+Hugepages need `vm.nr_hugepages > 0`. Recipe: `just bench-spsc-drain 7,8`
+after `just enable-hugepages`.
+
+### SPMC
+
+A bounded broadcast ring with one producer and any number of cloneable
+consumers. Every consumer sees every published value. The producer never
+waits for consumers: one that falls more than `CAPACITY` slots behind gets
+`ReadResult::Lapped` and jumps to the newest slot. Slow readers lose data
+instead of slowing the producer down.
+
+#### Single-thread micro (Criterion, no cross-core traffic)
+
+One thread publishes a value and reads it straight back with `try_read`.
+
+| Capacity | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| 64 | 4.55 ns | 2.84 ns | 1.60x |
+| 1024 | 4.60 ns | 2.84 ns | 1.62x |
+| 65536 | 4.61 ns | 2.83 ns | 1.63x |
+
+Recipe: `taskset -c 7 just bench-spmc-micro`.
+
+#### Cross-core handoff (cores 7 + 8)
+
+Latency from a `publish` on one core to the matching `try_read` on the other,
+with `CAPACITY=1`.
+
+| Percentile | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| p50 | 124 ns | 83 ns | 1.49x |
+| p90 | 155 ns | 106 ns | 1.46x |
+| p99 | 185 ns | 122 ns | 1.52x |
+| p99.9 | 203 ns | 132 ns | 1.54x |
+| max | N/A* | N/A* | n/a |
+
+> N/A* because SMI hits on my laptop make the max meaningless. See
+> "About tails" above.
+
+Recipe: `just bench-spmc-handoff 7,8`.
+
+#### Lapped recovery (`CAPACITY=128`, 2 s per delay)
+
+The producer publishes flat out and the consumer waits a fixed delay between
+reads. `Value` latency is the cost of a successful read. `Lapped` latency is
+the cost of detecting and recovering from a lap. `Skipped` is how many values
+a lap jumps over.
+
+| Per-read delay | Lapped % | Value p50 | Value p99 | Lapped p50 | Skipped p50 |
+| --- | --- | --- | --- | --- | --- |
+| 0 ns | 1.6 % / 1.7 % | 15 ns / 9 ns | 71 ns / 50 ns | 111 ns / 67 ns | 132 / 132 |
+| 38 ns | 7.2 % / 7.1 % | 15 ns / 9 ns | 93 ns / 60 ns | 119 ns / 67 ns | 133 / 133 |
+| 192 ns | 14 % / 20 % | 15 ns / 33 ns | 104 ns / 67 ns | 118 ns / 74 ns | 143 / 155 |
+| 771 ns | 33 % / 50 % | 57 ns / 37 ns | 101 ns / 66 ns | 116 ns / 77 ns | 184 / 185 |
+| 3.9 us | 100 % / 100 % | n/a | n/a | 119 ns / 43 ns | 270 / 425 |
+| 19.3 us | 100 % / 100 % | n/a | n/a | 72 ns / 84 ns | 1 295 / 2 091 |
+| 77.2 us | 100 % / 100 % | n/a | n/a | 118 ns / 85 ns | 5 147 / 8 303 |
+
+`n/a` marks rows with fewer than 100 successful reads. With turbo on the
+producer publishes about 215 M values in 2 s instead of about 133 M, so at the
+same consumer delay the consumer gets lapped more often and each lap skips
+more values.
+
+Recipe: `just bench-spmc-lapped 7,8`.
+
+#### Capacity sweep (sustained producer, 2 s per capacity)
+
+A single consumer reads as fast as it can while the producer publishes flat
+out. The producer publishes about 130 M values per cell with turbo off and
+about 210 M with turbo on.
+
+| Capacity | Values read | Lapped | p50 | p99 | p99.9 |
+| --- | --- | --- | --- | --- | --- |
+| 16 | 18.0 M / 19.3 M | 5.85 M / 9.28 M | 55 ns / 49 ns | 116 ns / 92 ns | 132 ns / 100 ns |
+| 256 | 46.2 M / 74.8 M | 336 k / 543 k | 14 ns / 9 ns | 60 ns / 37 ns | 91 ns / 54 ns |
+| 4 096 | 49.4 M / 79.5 M | 19.6 k / 31.6 k | 14 ns / 9 ns | 18 ns / 11 ns | 64 ns / 44 ns |
+| 65 536 | 50.9 M / 81.3 M | 1.3 k / 2.1 k | 15 ns / 9 ns | 16 ns / 10 ns | 53 ns / 32 ns |
+| 1 048 576 | 50.3 M / 80.4 M | 75 / 122 | 14 ns / 9 ns | 15 ns / 10 ns | 92 ns / 73 ns |
+
+Recipe: `just bench-spmc-capacity-sweep 7,8`.
+
+### SeqLock
+
+A single value shared by one writer and many readers. The writer never waits.
+Readers copy the value and use a sequence number to detect a write that raced
+with the copy, retrying until they get a consistent snapshot. It fits
+"latest state" data, such as a top-of-book snapshot, where only the newest
+value matters.
+
+#### Single-thread micro (Criterion, no cross-core traffic)
+
+One thread writes a value and reads it straight back.
+
+| Benchmark | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| write + read | 3.17 ns | 1.96 ns | 1.62x |
+
+Recipe: `taskset -c 7 just bench-seqlock-micro`.
+
+#### Cross-core handoff (cores 7 + 8)
+
+Latency from a `write` on one core to the first `read` on the other core that
+observes it.
+
+| Percentile | Turbo off | Turbo on | Off / on |
+| --- | --- | --- | --- |
+| p50 | 86 ns | 55 ns | 1.56x |
+| p90 | 88 ns | 56 ns | 1.57x |
+| p99 | 89 ns | 64 ns | 1.39x |
+| p99.9 | 98 ns | 64 ns | 1.53x |
+| max | N/A* | N/A* | n/a |
+
+> N/A* because SMI hits on my laptop make the max meaningless. See
+> "About tails" above.
+
+Recipe: `just bench-seqlock-handoff 7,8`.
 
 ## Test coverage
 
