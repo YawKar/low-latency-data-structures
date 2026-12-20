@@ -84,10 +84,8 @@ where
     #[inline]
     #[must_use = "if the queue is full, the returned item must be handled (e.g. retried) or it is silently dropped"]
     pub fn push(&mut self, item: T) -> Option<T> {
-        if self.cached_tail.wrapping_sub(self.cached_head) == CAPACITY {
-            if self.still_full() {
-                return Some(item);
-            }
+        if self.cached_tail.wrapping_sub(self.cached_head) == CAPACITY && self.still_full() {
+            return Some(item);
         }
         let slot_ptr = self
             .slots_ptr

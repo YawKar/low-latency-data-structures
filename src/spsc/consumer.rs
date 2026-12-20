@@ -81,10 +81,8 @@ where
     #[inline]
     #[must_use = "ignoring the popped item silently drops it"]
     pub fn pop(&mut self) -> Option<T> {
-        if self.cached_head == self.cached_tail {
-            if self.still_empty() {
-                return None;
-            }
+        if self.cached_head == self.cached_tail && self.still_empty() {
+            return None;
         }
         let slot_ptr = self
             .slots_ptr

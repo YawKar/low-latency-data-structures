@@ -92,7 +92,7 @@ where
         Self {
             state: self.state.clone(),
             inner: self.inner.clone(),
-            _not_sync: self._not_sync.clone(),
+            _not_sync: self._not_sync,
         }
     }
 }
